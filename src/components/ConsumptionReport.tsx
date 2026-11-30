@@ -48,6 +48,14 @@ const DEVICE_TYPE_TO_SERVICE: Record<DeviceType, string> = {
   other: 'other',
 };
 
+/**
+ * Ценовата група се сравнява без значение от интервали, точки, тирета и главни/малки букви,
+ * за да съвпадат напр. „Аб. 95308012“, „Аб.95308012“ и „аб 95308012“.
+ */
+function normGroup(g: string | null | undefined): string {
+  return (g ?? '').toLowerCase().replace(/[\s.\-_,]/g, '');
+}
+
 const EXPORT_COLUMNS = [
   'SAP номер',
   'Наименование на фирма',
@@ -150,26 +158,32 @@ export function ConsumptionReport({
   // All invoice amounts for the same service type within a company+location are summed, but the quantity
   // is taken once (e.g. network + energy suppliers bill the same kWh).
   const unitPricesByCompany = useMemo(() => {
-    const groups: Record<string, { totalAmount: number; quantity: number; unit: string; supplierNames: Set<string> }> = {};
+    const groups: Record<string, { totalAmount: number; quantity: number; unit: string; supplierNames: Set<string>; labels: Set<string> }> = {};
     for (const inv of locationFilteredInvoices) {
       if (inv.service_month !== month) continue;
       const supplier = suppliers.find((s) => s.id === inv.supplier_id);
       if (!supplier) continue;
       const serviceKey = DEVICE_TYPE_TO_SERVICE[supplier.service_type as DeviceType] ?? 'other';
-      const compKey = `${supplier.company_id ?? 'null'}|${supplier.location_id ?? 'null'}|${serviceKey}|${(inv.price_group ?? '').trim()}`;
+      const compKey = `${supplier.company_id ?? 'null'}|${supplier.location_id ?? 'null'}|${serviceKey}|${normGroup(inv.price_group)}`;
       if (!groups[compKey]) {
-        groups[compKey] = { totalAmount: 0, quantity: Number(inv.quantity), unit: inv.unit, supplierNames: new Set() };
+        groups[compKey] = { totalAmount: 0, quantity: 0, unit: inv.unit, supplierNames: new Set(), labels: new Set() };
       }
+      // пренос и доставка фактурират едни и същи kWh: взима се най-голямото количество в групата,
+      // така че фактура с празно количество не нулира цената
+      groups[compKey].quantity = Math.max(groups[compKey].quantity, Number(inv.quantity) || 0);
+      if (inv.price_group?.trim()) groups[compKey].labels.add(inv.price_group.trim());
       groups[compKey].totalAmount += Number(inv.amount);
       groups[compKey].supplierNames.add(supplier.name);
     }
-    const prices: Record<string, { price: number; unit: string; supplierName: string }> = {};
+    const prices: Record<string, { price: number; unit: string; supplierName: string; label: string; quantity: number }> = {};
     for (const [key, g] of Object.entries(groups)) {
       if (g.quantity > 0) {
         prices[key] = {
           price: Math.round((g.totalAmount / g.quantity) * 100000) / 100000,
           unit: g.unit,
           supplierName: Array.from(g.supplierNames).join(', '),
+          label: Array.from(g.labels)[0] ?? '',
+          quantity: g.quantity,
         };
       }
     }
@@ -184,7 +198,7 @@ export function ConsumptionReport({
       const [compId, locId, serviceKey, group] = key.split('|');
       if (selectedCompanyId !== 'all' && compId !== selectedCompanyId) continue;
       if (selectedLocationId !== 'all' && locId !== selectedLocationId) continue;
-      const displayKey = group ? `${serviceKey}|${group}` : serviceKey;
+      const displayKey = group ? `${serviceKey}|${val.label || group}` : serviceKey;
       if (!result[displayKey]) result[displayKey] = val;
     }
     return result;
@@ -193,7 +207,7 @@ export function ConsumptionReport({
   // Ключ на цената за уред: с ценовата му група, ако за нея има фактура за месеца; иначе общата цена.
   const priceKeyFor = (device: Device): string => {
     const base = `${device.company_id ?? 'null'}|${device.location_id ?? 'null'}|${DEVICE_TYPE_TO_SERVICE[device.type]}|`;
-    const group = (device.price_group ?? '').trim();
+    const group = normGroup(device.price_group);
     return group && unitPricesByCompany[base + group] ? base + group : base;
   };
 
@@ -235,16 +249,10 @@ export function ConsumptionReport({
   // Ключ: "<companyId>|<locationId>" (същият като за цените).
   const electricityLoss = useMemo(() => {
     const delivered: Record<string, number> = {};
-    // количеството се взима веднъж на група (мрежа + доставка фактурират едни и същи kWh)
-    const seenQty = new Set<string>();
-    for (const inv of locationFilteredInvoices) {
-      if (inv.service_month !== month) continue;
-      const supplier = suppliers.find((s) => s.id === inv.supplier_id);
-      if (!supplier || supplier.service_type !== 'electricity') continue;
-      const key = `${supplier.company_id ?? 'null'}|${supplier.location_id ?? 'null'}|electricity|${(inv.price_group ?? '').trim()}`;
-      if (seenQty.has(key)) continue;
-      seenQty.add(key);
-      delivered[key] = Number(inv.quantity);
+    // количеството по фактура за групата (най-голямото от пренос/доставка)
+    for (const [key, val] of Object.entries(unitPricesByCompany)) {
+      if (key.split('|')[2] !== 'electricity') continue;
+      delivered[key] = val.quantity;
     }
     const consumed: Record<string, number> = {};
     for (const n of netConsumptions.values()) {
@@ -263,6 +271,32 @@ export function ConsumptionReport({
   }, [locationFilteredInvoices, suppliers, month, netConsumptions, unitPricesByCompany]);
 
   const electricityLossCoefficients = electricityLoss.coefficients;
+
+  // Уреди с консумация за месеца, за които няма цена (няма фактура нито за групата им, нито без група).
+  // Групирани по „услуга · група“, за да се покаже какво липсва.
+  const missingPrices = useMemo(() => {
+    const out: Record<string, { service: string; group: string; count: number; consumption: number; unit: string }> = {};
+    for (const n of Array.from(netConsumptions.values()) as NetConsumption[]) {
+      const d = n.device;
+      if (n.net === 0 || (d.is_base && d.type === 'water')) continue;
+      if (!devicesForReport.some((x) => x.id === d.id)) continue;
+      if (!deviceClients.some((dc) => dc.device_id === d.id)) continue;
+      if (unitPricesByCompany[priceKeyFor(d)]) continue;
+      const service = DEVICE_TYPE_TO_SERVICE[d.type];
+      const group = (d.price_group ?? '').trim();
+      const k = `${service}|${group}`;
+      if (!out[k]) out[k] = { service, group, count: 0, consumption: 0, unit: d.unit };
+      out[k].count += 1;
+      out[k].consumption += n.net;
+    }
+    return Object.values(out);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [netConsumptions, devicesForReport, deviceClients, unitPricesByCompany]);
+
+  const invoiceGroupsForMonth = useMemo(
+    () => Array.from(new Set(Object.values(unitPricesByCompany).map((p) => p.label).filter(Boolean))).sort(),
+    [unitPricesByCompany],
+  );
 
   // Проверка по абонат: доставени kWh по фактура срещу сбор нето kWh от уредите.
   // Ако уредите са повече от фактурата, най-често на някой главен уред липсват подуредите,
@@ -288,7 +322,7 @@ export function ConsumptionReport({
         );
         return {
           key,
-          label: [company?.name, location?.name, group || null].filter(Boolean).join(' · ') || 'Без фирма',
+          label: [company?.name, location?.name, unitPricesByCompany[key]?.label || group || null].filter(Boolean).join(' · ') || 'Без фирма',
           delivered,
           consumed,
           lossPct: consumed > 0 ? (delivered / consumed - 1) * 100 : 0,
@@ -630,6 +664,28 @@ export function ConsumptionReport({
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Уреди без цена за месеца */}
+      {hasData && missingPrices.length > 0 && (
+        <div className="mb-4 flex items-start gap-3 rounded-xl border border-red-200 bg-red-50/60 px-4 py-3.5">
+          <Icon name="AlertTriangle" size={18} className="mt-0.5 shrink-0 text-red-500" />
+          <div className="text-sm text-red-800">
+            <p className="font-semibold">Няма цена за част от уредите – сумите им излизат 0.</p>
+            <ul className="mt-1 list-disc pl-5">
+              {missingPrices.map((m) => (
+                <li key={`${m.service}|${m.group}`}>
+                  {SERVICE_TYPE_LABELS[m.service as keyof typeof SERVICE_TYPE_LABELS] ?? m.service}
+                  {m.group ? <> – група „{m.group}“</> : ' – без група'}: {m.count} уреда, {formatValue(Math.round(m.consumption))} {m.unit}
+                </li>
+              ))}
+            </ul>
+            <p className="mt-1">
+              Добавете фактура за {formatMonthLabel(month)} в „Доставчици“ със същата „Ценова група“ и попълнено количество.
+              {invoiceGroupsForMonth.length > 0 && <> Групи във фактурите за месеца: {invoiceGroupsForMonth.map((g) => `„${g}“`).join(', ')}.</>}
+            </p>
           </div>
         </div>
       )}
