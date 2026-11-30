@@ -158,7 +158,7 @@ export function ConsumptionReport({
   // All invoice amounts for the same service type within a company+location are summed, but the quantity
   // is taken once (e.g. network + energy suppliers bill the same kWh).
   const unitPricesByCompany = useMemo(() => {
-    const groups: Record<string, { totalAmount: number; quantity: number; unit: string; supplierNames: Set<string>; labels: Set<string> }> = {};
+    const groups: Record<string, { totalAmount: number; quantity: number; qtyBySupplier: Record<string, number>; unit: string; supplierNames: Set<string>; labels: Set<string> }> = {};
     for (const inv of locationFilteredInvoices) {
       if (inv.service_month !== month) continue;
       const supplier = suppliers.find((s) => s.id === inv.supplier_id);
@@ -166,11 +166,15 @@ export function ConsumptionReport({
       const serviceKey = DEVICE_TYPE_TO_SERVICE[supplier.service_type as DeviceType] ?? 'other';
       const compKey = `${supplier.company_id ?? 'null'}|${supplier.location_id ?? 'null'}|${serviceKey}|${normGroup(inv.price_group)}`;
       if (!groups[compKey]) {
-        groups[compKey] = { totalAmount: 0, quantity: 0, unit: inv.unit, supplierNames: new Set(), labels: new Set() };
+        groups[compKey] = { totalAmount: 0, quantity: 0, qtyBySupplier: {}, unit: inv.unit, supplierNames: new Set(), labels: new Set() };
       }
-      // пренос и доставка фактурират едни и същи kWh: взима се най-голямото количество в групата,
-      // така че фактура с празно количество не нулира цената
-      groups[compKey].quantity = Math.max(groups[compKey].quantity, Number(inv.quantity) || 0);
+      // Количество за групата:
+      //  - фактурите на един доставчик се събират (напр. ВиК фактурира отделно два водомера);
+      //  - между доставчици се взима най-голямото (пренос и доставка на ток са за едни и същи kWh),
+      //    така че и фактура с празно количество не нулира цената.
+      const g = groups[compKey];
+      g.qtyBySupplier[supplier.id] = (g.qtyBySupplier[supplier.id] ?? 0) + (Number(inv.quantity) || 0);
+      g.quantity = Math.max(...Object.values(g.qtyBySupplier));
       if (inv.price_group?.trim()) groups[compKey].labels.add(inv.price_group.trim());
       groups[compKey].totalAmount += Number(inv.amount);
       groups[compKey].supplierNames.add(supplier.name);
