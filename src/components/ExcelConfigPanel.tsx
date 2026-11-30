@@ -2,16 +2,13 @@ import { useEffect, useMemo, useState } from 'react';
 import { supabase } from '@/lib/supabase';
 import type { Device, Client, DeviceDependency, DeviceClientWithClient, Reading, Supplier, SupplierInvoice } from '@/lib/supabase';
 import {
-  EXCEL_CONFIG_09_2026,
-  EXCEL_MANUAL_DEVICES_09_2026,
-  EXCEL_ADJUSTMENTS_09_2026,
   EXCEL_CONFIG_COMPANY_ID,
-  EXCEL_CONFIG_MONTH,
-  EXCEL_INVOICES_09_2026,
+  EXCEL_MONTH_CONFIGS,
   ELECTRICITY_GROUP_BY_BUILDING,
   WATER_GROUP_INDUSTRIAL,
   WATER_GROUP_POTABLE,
   type DeviceRef,
+  type ExcelMonthConfig,
 } from '@/lib/excelConfig';
 import { Icon } from './Icon';
 
@@ -40,7 +37,6 @@ function quantityLabel(m: { value?: number; meterReadings?: Record<string, numbe
   return fmtNum(m.value ?? 0);
 }
 
-const SERVICE_MONTH = EXCEL_CONFIG_MONTH.slice(0, 7);
 
 /** Ценова група за уред в София според Excel (абонат за ток / вид вода). */
 function excelGroupFor(d: { name: string; type: string; company_id: string | null }): string | null {
@@ -53,7 +49,31 @@ function excelGroupFor(d: { name: string; type: string; company_id: string | nul
   return null;
 }
 
-export function ExcelConfigPanel({ devices, readings, clients, deviceDependencies, deviceClients, suppliers, supplierInvoices, onDone, onBack }: ExcelConfigPanelProps) {
+export function ExcelConfigPanel(props: ExcelConfigPanelProps) {
+  const [monthIdx, setMonthIdx] = useState(0);
+  const cfg = EXCEL_MONTH_CONFIGS[monthIdx];
+  return (
+    <div>
+      <div className="mx-auto mb-4 flex max-w-6xl flex-wrap gap-2">
+        {EXCEL_MONTH_CONFIGS.map((c, i) => (
+          <button
+            key={c.month}
+            onClick={() => setMonthIdx(i)}
+            className={`rounded-lg border px-3.5 py-2 text-sm font-semibold shadow-sm ${i === monthIdx ? 'border-sky-500 bg-sky-50 text-sky-700' : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'}`}
+          >
+            {c.label}
+          </button>
+        ))}
+      </div>
+      <ExcelMonthPanel key={cfg.month} {...props} config={cfg} />
+    </div>
+  );
+}
+
+function ExcelMonthPanel({ devices, readings, clients, deviceDependencies, deviceClients, suppliers, supplierInvoices, onDone, onBack, config }: ExcelConfigPanelProps & { config: ExcelMonthConfig }) {
+  const MONTH = config.month;
+  const SERVICE_MONTH = MONTH.slice(0, 7);
+  const monthShort = `${MONTH.slice(5, 7)}.${MONTH.slice(0, 4)}`;
   const [status, setStatus] = useState<'idle' | 'saving' | 'done'>('idle');
   const [log, setLog] = useState<string[]>([]);
   // null = проверява се; true/false = има ли новите полета в базата
@@ -80,12 +100,12 @@ export function ExcelConfigPanel({ devices, readings, clients, deviceDependencie
   const manualEnabled = hasNewColumns === true;
 
   // Ръчни уреди: съществуват ли вече
-  const manualPlan = useMemo(() => EXCEL_MANUAL_DEVICES_09_2026.map((m) => {
+  const manualPlan = useMemo(() => config.manual.map((m) => {
     const existing = companyDevices.filter((d) => d.name === m.name);
     const like = companyDevices.filter((d) => d.name === m.likeDevice.name);
     return { cfg: m, existingId: existing.length === 1 ? existing[0].id : null, duplicate: existing.length > 1, like: like.length === 1 ? like[0] : null };
   }), [companyDevices]);
-  const manualNames = new Set(EXCEL_MANUAL_DEVICES_09_2026.map((m) => m.name));
+  const manualNames = new Set(config.manual.map((m) => m.name));
 
   const resolveDevice = (ref: DeviceRef): { id: string | null; error: string | null; skip?: boolean } => {
     const found = companyDevices.filter((d) => d.name === ref.name && (ref.number === undefined || d.number === ref.number));
@@ -104,7 +124,7 @@ export function ExcelConfigPanel({ devices, readings, clients, deviceDependencie
     return { id: null, error: `Клиент „${name}“: намерени ${found.length}, очаква се 1` };
   };
 
-  const items = useMemo(() => EXCEL_CONFIG_09_2026.map((cfg) => {
+  const items = useMemo(() => config.items.map((cfg) => {
     const errors: string[] = [];
     const dev = resolveDevice(cfg.device);
     if (dev.error) errors.push(dev.error);
@@ -151,10 +171,24 @@ export function ExcelConfigPanel({ devices, readings, clients, deviceDependencie
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [companyDevices, clients, deviceDependencies, deviceClients, manualEnabled]);
 
-  const adjustmentPlan = useMemo(() => EXCEL_ADJUSTMENTS_09_2026.map((a) => {
+  const adjustmentPlan = useMemo(() => config.adjustments.map((a) => {
     const dev = resolveDevice(a.device);
-    const reading = dev.id ? readings.find((r) => r.device_id === dev.id && r.reading_date === EXCEL_CONFIG_MONTH) : undefined;
+    const reading = dev.id ? readings.find((r) => r.device_id === dev.id && r.reading_date === MONTH) : undefined;
     return { cfg: a, deviceId: dev.id, error: dev.error, reading, current: Number(reading?.adjustment ?? 0) || 0 };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [companyDevices, readings]);
+
+  // Показания за месеца (напр. сменени главни водомери)
+  const readingPlan = useMemo(() => config.readings.map((rc) => {
+    const dev = resolveDevice(rc.device);
+    const reading = dev.id ? readings.find((r) => r.device_id === dev.id && r.reading_date === MONTH) : undefined;
+    return {
+      cfg: rc,
+      deviceId: dev.id && !dev.id.startsWith(NEW_PREFIX) ? dev.id : null,
+      error: dev.error,
+      currentValue: reading ? (reading.raw_value ?? reading.value) : null,
+      currentAdj: Number(reading?.adjustment ?? 0) || 0,
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [companyDevices, readings]);
 
@@ -165,7 +199,7 @@ export function ExcelConfigPanel({ devices, readings, clients, deviceDependencie
     return Array.from(counts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
   }, [companyDevices]);
   const groupsEnabled = hasPriceGroups === true;
-  const invoicePlan = useMemo(() => EXCEL_INVOICES_09_2026.map((inv) => {
+  const invoicePlan = useMemo(() => config.invoices.map((inv) => {
     const sup = suppliers
       .filter((s) => s.company_id === EXCEL_CONFIG_COMPANY_ID && s.location_id === sofiaLocationId && s.service_type === inv.service)
       .sort((a, b) => a.name.localeCompare(b.name))[0] ?? null;
@@ -195,10 +229,11 @@ export function ExcelConfigPanel({ devices, readings, clients, deviceDependencie
   const adjustmentErrors = manualEnabled
     ? adjustmentPlan.flatMap((a) => [
         ...(a.error ? [a.error] : []),
-        ...(!a.error && !a.reading ? [`Няма показание за 09.2026 на „${a.cfg.device.name}“ – корекцията ще се запише, след като се въведе показание`] : []),
+        ...(!a.error && !a.reading ? [`Няма показание за ${monthShort} на „${a.cfg.device.name}“ – корекцията ще се запише, след като се въведе показание`] : []),
       ])
     : [];
-  const allErrors = [...items.flatMap((i) => i.errors), ...manualErrors, ...groupErrors];
+  const readingErrors = readingPlan.flatMap((r) => (r.error ? [r.error] : []));
+  const allErrors = [...items.flatMap((i) => i.errors), ...manualErrors, ...groupErrors, ...readingErrors];
 
   const handleApply = async () => {
     if (allErrors.length > 0 || hasNewColumns === null || hasPriceGroups === null) return;
@@ -235,7 +270,7 @@ export function ExcelConfigPanel({ devices, readings, clients, deviceDependencie
         createdIds.set(m.cfg.name, id);
         const readingRows = m.cfg.meterReadings
           ? Object.entries(m.cfg.meterReadings).map(([date, v]) => ({ device_id: id, reading_date: date, value: v, raw_value: v, note: m.cfg.note }))
-          : [{ device_id: id, reading_date: EXCEL_CONFIG_MONTH, value: m.cfg.value ?? 0, raw_value: m.cfg.value ?? 0, note: m.cfg.note }];
+          : [{ device_id: id, reading_date: MONTH, value: m.cfg.value ?? 0, raw_value: m.cfg.value ?? 0, note: m.cfg.note }];
         const rd = await supabase.from('readings').upsert(readingRows, { onConflict: 'device_id,reading_date' });
         if (rd.error) { messages.push(`✗ ${m.cfg.name} – показания: ${rd.error.message}`); continue; }
         const delC = await supabase.from('device_clients').delete().eq('device_id', id);
@@ -273,10 +308,24 @@ export function ExcelConfigPanel({ devices, readings, clients, deviceDependencie
       messages.push(`✓ ${it.label}`);
     }
 
+    // 2б) Показания за месеца (с корекция, ако е зададена)
+    for (const r of readingPlan) {
+      if (!r.deviceId) continue;
+      const adjPart = manualEnabled && r.cfg.adjustment !== undefined ? { adjustment: r.cfg.adjustment } : {};
+      const up = await supabase.from('readings').upsert(
+        { device_id: r.deviceId, reading_date: MONTH, value: r.cfg.value, raw_value: r.cfg.value, note: r.cfg.note, ...adjPart },
+        { onConflict: 'device_id,reading_date' },
+      );
+      messages.push(up.error
+        ? `✗ ${r.cfg.device.name} – показание: ${up.error.message}`
+        : `✓ ${r.cfg.device.name}: ${fmtNum(r.cfg.value)}${r.cfg.adjustment ? `, корекция ${r.cfg.adjustment > 0 ? '+' : ''}${fmtNum(r.cfg.adjustment)}` : ''}`);
+      if (!manualEnabled && r.cfg.adjustment) messages.push(`– ${r.cfg.device.name}: корекцията е пропусната (няма поле „корекция“ в базата)`);
+    }
+
     // 3) Корекции за месеца
     if (manualEnabled) {
       for (const a of adjustmentPlan) {
-        if (!a.deviceId || !a.reading) { messages.push(`– ${a.cfg.device.name}: корекцията е пропусната (няма показание за 09.2026)`); continue; }
+        if (!a.deviceId || !a.reading) { messages.push(`– ${a.cfg.device.name}: корекцията е пропусната (няма показание за ${monthShort})`); continue; }
         const up = await supabase.from('readings').update({ adjustment: a.cfg.value }).eq('id', a.reading.id);
         if (up.error) messages.push(`✗ ${a.cfg.device.name} – корекция: ${up.error.message}`);
         else messages.push(`✓ ${a.cfg.device.name}: корекция ${a.cfg.value > 0 ? '+' : ''}${fmtNum(a.cfg.value)}`);
@@ -305,15 +354,15 @@ export function ExcelConfigPanel({ devices, readings, clients, deviceDependencie
         const vat = Math.round(p.cfg.amount * 0.2 * 100) / 100;
         const ins = await supabase.from('supplier_invoices').insert({
           supplier_id: p.supplier.id,
-          invoice_number: `Excel 09.2026 – ${p.cfg.group}`,
-          invoice_date: '2026-09-30',
+          invoice_number: `Excel ${monthShort} – ${p.cfg.group}`,
+          invoice_date: `${SERVICE_MONTH}-28`,
           service_month: SERVICE_MONTH,
           quantity: p.cfg.quantity,
           unit: p.cfg.unit,
           amount: p.cfg.amount,
           vat_amount: vat,
           total_amount: Math.round((p.cfg.amount + vat) * 100) / 100,
-          note: `Създадено от „Настройки от Excel“ (m_9_2026). ${p.cfg.source}`,
+          note: `Създадено от „Настройки от Excel“ (${config.source}). ${p.cfg.source}`,
           price_group: p.cfg.group,
         });
         messages.push(ins.error ? `✗ Фактура „${p.cfg.group}“: ${ins.error.message}` : `✓ Фактура „${p.cfg.group}“: ${fmtNum(p.cfg.quantity)} ${p.cfg.unit}, ${fmtNum(p.cfg.amount)} €`);
@@ -332,7 +381,7 @@ export function ExcelConfigPanel({ devices, readings, clients, deviceDependencie
     <div className="mx-auto max-w-6xl">
       <div className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
-          <h2 className="text-xl font-bold text-slate-900">Настройки от Excel – м.09.2026</h2>
+          <h2 className="text-xl font-bold text-slate-900">Настройки от Excel – {config.label}</h2>
           <p className="mt-1 max-w-3xl text-sm text-slate-500">
             Зависимостите („изважда“), процентите на клиентите, ръчните количества и корекциите за уредите в София, така че сметката да съвпада с месечния Excel.
             Останалите уреди не се променят. Може да се пусне повторно – резултатът е същият.
@@ -368,13 +417,13 @@ export function ExcelConfigPanel({ devices, readings, clients, deviceDependencie
         <div className={`mb-4 rounded-xl border px-4 py-3 text-sm ${failed.length ? 'border-red-200 bg-red-50 text-red-800' : 'border-emerald-200 bg-emerald-50 text-emerald-800'}`}>
           <p className="font-semibold">{failed.length ? `Готово с ${failed.length} грешки.` : 'Готово. Всички настройки са записани.'}</p>
           {(failed.length > 0 || skippedMsgs.length > 0) && <ul className="mt-1 list-disc pl-5">{[...failed, ...skippedMsgs].map((l, i) => <li key={i}>{l}</li>)}</ul>}
-          <p className="mt-1">Отворете Справката за септември, за да видите новите суми.</p>
+          <p className="mt-1">Отворете Справката за {config.label.toLowerCase()}, за да видите новите суми.</p>
         </div>
       )}
 
       {manualEnabled && (
         <section className="mb-6">
-          <h3 className="mb-2 text-sm font-semibold text-slate-700">Нови уреди (ръчни количества и главен промишлен водомер)</h3>
+          <h3 className="mb-2 text-sm font-semibold text-slate-700">Ръчни уреди и нови уреди – количества за {monthShort}</h3>
           <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
             <table className="w-full text-sm">
               <thead>
@@ -404,7 +453,7 @@ export function ExcelConfigPanel({ devices, readings, clients, deviceDependencie
 
       {manualEnabled && (
         <section className="mb-6">
-          <h3 className="mb-2 text-sm font-semibold text-slate-700">Корекции за 09.2026</h3>
+          <h3 className="mb-2 text-sm font-semibold text-slate-700">Корекции за {monthShort}</h3>
           {adjustmentErrors.length > 0 && (
             <ul className="mb-2 list-disc pl-5 text-xs text-amber-700">{adjustmentErrors.map((e, i) => <li key={i}>{e}</li>)}</ul>
           )}
@@ -443,7 +492,7 @@ export function ExcelConfigPanel({ devices, readings, clients, deviceDependencie
         </div>
       )}
 
-      {groupsEnabled && (
+      {groupsEnabled && config.invoices.length > 0 && (
         <section className="mb-6">
           <h3 className="mb-2 text-sm font-semibold text-slate-700">Отделни цени: абонати за ток, питейна и промишлена вода</h3>
           <p className="mb-2 text-xs text-slate-500">
@@ -456,7 +505,7 @@ export function ExcelConfigPanel({ devices, readings, clients, deviceDependencie
                 <tr className="border-b border-slate-100 bg-slate-50/50 text-left text-xs font-medium text-slate-500">
                   <th className="px-4 py-3">Група</th>
                   <th className="px-4 py-3 text-right">Уреди</th>
-                  <th className="px-4 py-3 text-right">Фактура 09.2026</th>
+                  <th className="px-4 py-3 text-right">Фактура {monthShort}</th>
                   <th className="px-4 py-3">Доставчик</th>
                   <th className="px-4 py-3">Състояние</th>
                 </tr>
@@ -476,10 +525,42 @@ export function ExcelConfigPanel({ devices, readings, clients, deviceDependencie
           </div>
           {oldInvoices.length > 0 && (
             <p className="mt-2 text-xs text-slate-500">
-              Фактури за 09.2026 без група ({oldInvoices.map((x) => x.invoice_number).join(', ')}) няма да се ползват за уредите с група.
+              Фактури за {monthShort} без група ({oldInvoices.map((x) => x.invoice_number).join(', ')}) няма да се ползват за уредите с група.
               Ако вече са заменени от фактурите по група, може да ги изтриете от „Доставчици“.
             </p>
           )}
+        </section>
+      )}
+
+      {readingPlan.length > 0 && (
+        <section className="mb-6">
+          <h3 className="mb-2 text-sm font-semibold text-slate-700">Показания за {monthShort}</h3>
+          <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-slate-100 bg-slate-50/50 text-left text-xs font-medium text-slate-500">
+                  <th className="px-4 py-3">Уред</th>
+                  <th className="px-4 py-3 text-right">Сега</th>
+                  <th className="px-4 py-3 text-right">След</th>
+                  <th className="px-4 py-3">Откъде</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-50">
+                {readingPlan.map((r) => (
+                  <tr key={r.cfg.device.name}>
+                    <td className="px-4 py-3 font-medium text-slate-700">{r.cfg.device.name}</td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-500">
+                      {r.currentValue === null ? '—' : fmtNum(Number(r.currentValue))}{r.currentAdj ? ` (${r.currentAdj > 0 ? '+' : ''}${fmtNum(r.currentAdj)})` : ''}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums">
+                      {fmtNum(r.cfg.value)}{r.cfg.adjustment ? ` (${r.cfg.adjustment > 0 ? '+' : ''}${fmtNum(r.cfg.adjustment)})` : ''}
+                    </td>
+                    <td className="px-4 py-3 text-xs text-slate-500">{r.cfg.note}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </section>
       )}
 
@@ -508,6 +589,10 @@ export function ExcelConfigPanel({ devices, readings, clients, deviceDependencie
           </tbody>
         </table>
       </div>
+
+      {config.warning && (
+        <p className="mt-4 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">{config.warning}</p>
+      )}
 
       <div className="mt-4 flex items-center justify-end gap-3">
         <button
