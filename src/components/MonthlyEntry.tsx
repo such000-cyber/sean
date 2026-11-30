@@ -250,7 +250,9 @@ export function MonthlyEntry({ devices, readings, companies, clients, deviceClie
       'Предишно показание', 'Текущо показание', 'Корекция',
       'Разлика', 'Потребление (с коеф.)', 'Нето потребление',
       'Клиенти', 'Бележка',
+      'Фирма', 'Локация', 'Ценова група', 'Ръчен уред', 'Изважда',
     ];
+    const devLabel = (d: Device) => `${d.name}${d.number ? ` (№ ${d.number})` : ''}`;
 
     const dataRows: (string | number)[][] = [header];
 
@@ -284,6 +286,15 @@ export function MonthlyEntry({ devices, readings, companies, clients, deviceClie
         netConsumption ?? '',
         clientsStr,
         row.note ?? '',
+        companies.find((c) => c.id === device.company_id)?.name ?? '',
+        locations.find((l) => l.id === device.location_id)?.name ?? '',
+        device.price_group ?? '',
+        device.is_manual ? 'да' : '',
+        depIds
+          .map((id) => devices.find((d) => d.id === id))
+          .filter((d): d is Device => !!d)
+          .map(devLabel)
+          .join('; '),
       ]);
     }
 
